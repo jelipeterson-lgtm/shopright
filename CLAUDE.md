@@ -142,6 +142,8 @@ shopright/
 │   ├── ingest_stores.py               ← Download + geocode Book1.xlsx into database
 │   ├── repeat_rule.py                 ← "Same vendor, same store, two weeks in a row" rule (pure logic)
 │   ├── route_order.py                 ← Route Planner stop order: shortest total drive (pure logic)
+│   ├── pricing.py                     ← Pay per vendor ($65 first / $15 additional; $50 before 2026-11-01)
+│   ├── geocode.py                     ← Address → lat/lon: HERE first, Nominatim fallback, cached
 │   ├── requirements.txt               ← Python dependencies
 │   ├── tests/                         ← pytest suite + live_repeat_rule_check.py (real-API check, run by hand)
 │   ├── .env → ../.env                 ← symlink to root .env
@@ -225,7 +227,7 @@ shopright/
 | report_email | text | Email for sending reports |
 | phone | text | |
 | home_address | text | |
-| mileage_rate | numeric(4,3) | Default 0.725 (2026 IRS rate) |
+| mileage_rate | numeric(4,3) | Legacy — mileage is no longer paid (Nov 2026); not shown or used |
 | invoice_number_start | integer | Default 1 |
 | next_invoice_number | integer | Default 1 |
 | invoice_start_day | integer | Default 1 — day of month invoice period starts |
@@ -359,7 +361,7 @@ RLS: Users can read/insert/update/delete their own visits.
 
 ## Key Business Rules
 
-1. **Pricing**: $50 first vendor per store per day. $15 each additional vendor at same store same day. Calculated at invoice generation.
+1. **Pricing** (`backend/pricing.py`, mirrored in `frontend/src/utils/pricing.js`): $65 first vendor per store per day, $15 each additional vendor at the same store the same day. **Mileage is no longer paid** (no mileage line on the invoice, no mileage inputs). Shops dated before `PRICE_CHANGE_DATE` (2026-11-01) keep the old $50 first-vendor price. Route Planner earnings use the current price.
 
 2. **Fail Count**: Count of "Fail" values across evaluation fields per row. Blank if 0. Calculated server-side at Shop File generation. Never shown to user.
 
@@ -387,7 +389,7 @@ RLS: Users can read/insert/update/delete their own visits.
 
 14. **Phone numbers**: Always formatted as (555) 555-5555 in invoice output regardless of input format.
 
-15. **Route Planner (Primary Page)**: The main workflow page. Parses event emails and SMS check-ins (AI-first, pattern-match fallback). Optimizes route using HERE Maps Matrix Routing v8 (traffic-aware, uses departure time for historical patterns) with ORS as automatic fallback. **Stop order**: every stop pays the same whatever the order, so the best hourly rate is the order with the least total drive from start, through every stop, to end (`route_order.py`: exact for ≤12 stores, nearest-neighbour + 2-opt above). With a time window, the stops that pay least per minute they cost are dropped to overflow first. (Before Oct 8, 2026 a one-step-ahead "best $/minute next" pick pulled multi-vendor stores to the front and caused backtracking when starting from home.) Shows estimated arrival/departure per stop. "Accept Route" batch-creates Draft vendor visits. Individual vendor assessment status shown per store — tap to assess. Add stores manually via search (name, number, city, address). Add vendors to any store. "Skip"/"Remove" deletes Draft visits. Re-optimize mid-route uses current GPS location as start (falls back to saved start address if GPS unavailable); end address always preserved. Drag reorder auto-scrolls page near viewport edges. Stores tab removed from nav — all workflow through Route page. Close-store gate removed. **Stop completion**: A stop moves to the Completed section only when every planned vendor (from `s.vendors`) has a matching Complete visit by program name — extra/unplanned vendors that are Complete do NOT count toward planned vendor completion. Open vendors in the Completed section are tappable: tap creates a new visit and navigates to the assessment.
+15. **Route Planner (Primary Page)**: The main workflow page. Parses event emails and SMS check-ins (AI-first, pattern-match fallback). Optimizes route using HERE Maps Matrix Routing v8 (traffic-aware, uses departure time for historical patterns), sent in batches of 15 origins (HERE's per-request limit; before Dec 3, 2026 a 15+ store day failed over to ORS). ORS is the fallback; its old `api.openrouteservice.org` address returned 410 "Deprecated HeiGIT API URL" as of Dec 3, 2026 and has not been updated. If both fail, the plan uses straight-line distance ×1.3 at 35 mph instead of erroring. **Stop order**: every stop pays the same whatever the order, so the best hourly rate is the order with the least total drive from start, through every stop, to end (`route_order.py`: exact for ≤12 stores, nearest-neighbour + 2-opt above). With a time window, the stops that pay least per minute they cost are dropped to overflow first. (Before Oct 8, 2026 a one-step-ahead "best $/minute next" pick pulled multi-vendor stores to the front and caused backtracking when starting from home.) Shows estimated arrival/departure per stop. "Accept Route" batch-creates Draft vendor visits. Individual vendor assessment status shown per store — tap to assess. Add stores manually via search (name, number, city, address). Add vendors to any store. "Skip"/"Remove" deletes Draft visits. Re-optimize mid-route uses current GPS location as start (falls back to saved start address if GPS unavailable); end address always preserved. Drag reorder auto-scrolls page near viewport edges. Stores tab removed from nav — all workflow through Route page. Close-store gate removed. **Stop completion**: A stop moves to the Completed section only when every planned vendor (from `s.vendors`) has a matching Complete visit by program name — extra/unplanned vendors that are Complete do NOT count toward planned vendor completion. Open vendors in the Completed section are tappable: tap creates a new visit and navigates to the assessment.
 
 16. **Dates**: All dates use local timezone (not UTC). Previous bug caused dates to flip to next day after 5 PM Pacific. Fix: use local date construction instead of toISOString().
 
