@@ -118,3 +118,20 @@ def plan_route(earnings, est_minutes, drive, max_minutes=None):
         order = []
     kept = set(order)
     return order, [i for i in everything if i not in kept]
+
+
+# Fallback when no routing service answers: straight-line distance stretched to road miles,
+# driven at a typical mixed city/highway speed. Points are [lon, lat].
+ROAD_FACTOR = 1.3
+FALLBACK_MPH = 35
+
+
+def estimated_road_miles(a, b):
+    import math
+    lon1, lat1, lon2, lat2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+    return 3958.8 * 2 * math.asin(math.sqrt(h)) * ROAD_FACTOR
+
+
+def estimated_drive_minutes(miles):
+    return miles / FALLBACK_MPH * 60

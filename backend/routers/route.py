@@ -4,11 +4,13 @@ from typing import Optional, List
 from db import supabase_admin, claude, outbound
 from routers.auth import get_user_id
 from routers.stores import ensure_coordinates, haversine
-from route_order import plan_route
+from route_order import plan_route, estimated_road_miles, estimated_drive_minutes
 from geocode import geocode
 from pricing import stop_earnings
 from datetime import datetime, date
 import re
+
+HERE_MAX_ORIGINS = 15  # HERE synchronous matrix limit per request
 
 router = APIRouter(prefix="/route", tags=["route"])
 
@@ -510,41 +512,50 @@ def optimize_route(body: OptimizeRequest, authorization: str = Header(...)):
         today_str = datetime.now().strftime("%Y-%m-%d")
         departure_iso = f"{today_str}T{start_hour:02d}:{start_minute:02d}:00"
         try:
-            r = outbound.post(
-                "https://matrix.router.hereapi.com/v8/matrix",
-                params={"apikey": here_key, "async": "false"},
-                json={
-                    "origins": here_origins,
-                    "destinations": here_dests,
-                    "departureTime": departure_iso,
-                    "routingMode": "fast",
-                    "transportMode": "car",
-                    "matrixAttributes": ["travelTimes", "distances"],
-                },
-                timeout=30,
-            )
-            print(f"[route/optimize] HERE status={r.status_code}")
-            if r.status_code == 200:
+            # HERE's synchronous matrix takes at most HERE_MAX_ORIGINS origins per request, so a
+            # day with more stores than that is sent in batches of origins and stitched together.
+            num_dests = len(here_dests)
+            here_succeeded = True
+            for first in range(0, len(here_origins), HERE_MAX_ORIGINS):
+                batch = here_origins[first:first + HERE_MAX_ORIGINS]
+                r = outbound.post(
+                    "https://matrix.router.hereapi.com/v8/matrix",
+                    params={"apikey": here_key, "async": "false"},
+                    json={
+                        "origins": batch,
+                        "destinations": here_dests,
+                        "departureTime": departure_iso,
+                        "routingMode": "fast",
+                        "transportMode": "car",
+                        "matrixAttributes": ["travelTimes", "distances"],
+                    },
+                    timeout=30,
+                )
+                print(f"[route/optimize] HERE status={r.status_code} origins={first}-{first + len(batch) - 1}")
+                if r.status_code != 200:
+                    print(f"[route/optimize] HERE failed ({r.status_code}), falling back. Response: {r.text[:200]}")
+                    here_succeeded = False
+                    break
                 matrix = r.json().get("matrix", {})
                 travel_times_flat = matrix.get("travelTimes", [])
                 distances_flat = matrix.get("distances", [])
                 error_codes = matrix.get("errorCodes", [])
-                num_dests = len(here_dests)
-                for i in range(len(here_origins)):
+                for bi in range(len(batch)):
                     for j in range(num_dests):
-                        flat_idx = i * num_dests + j
+                        flat_idx = bi * num_dests + j
                         ec = error_codes[flat_idx] if flat_idx < len(error_codes) else 0
                         if ec == 0 and flat_idx < len(travel_times_flat) and travel_times_flat[flat_idx] is not None:
-                            drive_times[(i, j)] = travel_times_flat[flat_idx] / 60
-                            drive_distances[(i, j)] = (distances_flat[flat_idx] / 1609.34) if flat_idx < len(distances_flat) and distances_flat[flat_idx] is not None else 0
+                            drive_times[(first + bi, j)] = travel_times_flat[flat_idx] / 60
+                            drive_distances[(first + bi, j)] = (distances_flat[flat_idx] / 1609.34) if flat_idx < len(distances_flat) and distances_flat[flat_idx] is not None else 0
                         else:
-                            drive_times[(i, j)] = 9999
-                            drive_distances[(i, j)] = 0
-                here_succeeded = True
-            else:
-                print(f"[route/optimize] HERE failed ({r.status_code}), falling back to ORS. Response: {r.text[:200]}")
+                            drive_times[(first + bi, j)] = 9999
+                            drive_distances[(first + bi, j)] = 0
         except Exception as e:
-            print(f"[route/optimize] HERE exception: {type(e).__name__}: {e}, falling back to ORS")
+            here_succeeded = False
+            print(f"[route/optimize] HERE exception: {type(e).__name__}: {e}, falling back")
+        if not here_succeeded:
+            drive_times.clear()
+            drive_distances.clear()
 
     if not here_succeeded and ors_key:
         try:
@@ -560,20 +571,30 @@ def optimize_route(body: OptimizeRequest, authorization: str = Header(...)):
                 timeout=30,
             )
             print(f"[route/optimize] ORS status={r.status_code} response_preview={r.text[:300]}")
-            if r.status_code != 200:
-                return {"success": False, "data": None, "error": f"Route service error: {r.status_code} — {r.text[:200]}"}
-            matrix = r.json()
-            for i, row in enumerate(matrix.get("durations", [])):
-                for j, val in enumerate(row):
-                    drive_times[(i, j)] = (val / 60) if val is not None else 9999
-            for i, row in enumerate(matrix.get("distances", [])):
-                for j, val in enumerate(row):
-                    drive_distances[(i, j)] = (val / 1609.34) if val is not None else 0
+            if r.status_code == 200:
+                matrix = r.json()
+                for i, row in enumerate(matrix.get("durations", [])):
+                    for j, val in enumerate(row):
+                        drive_times[(i, j)] = (val / 60) if val is not None else 9999
+                for i, row in enumerate(matrix.get("distances", [])):
+                    for j, val in enumerate(row):
+                        drive_distances[(i, j)] = (val / 1609.34) if val is not None else 0
         except Exception as e:
             print(f"[route/optimize] ORS exception: {type(e).__name__}: {e}")
-            return {"success": False, "data": None, "error": f"Failed to get distances: {str(e)}"}
-    elif not here_succeeded:
-        return {"success": False, "data": None, "error": "Route optimization unavailable. Contact support."}
+            drive_times.clear()
+            drive_distances.clear()
+
+    if not drive_times:
+        # Neither routing service answered. Plan from straight-line distance instead of failing,
+        # so the shopper still gets a sensible order; times are rougher than usual.
+        print("[route/optimize] using straight-line estimates")
+        origins_ll = [start_ll] + [[s["longitude"], s["latitude"]] for s in stores]
+        dests_ll = [[s["longitude"], s["latitude"]] for s in stores] + [end_ll]
+        for i, o in enumerate(origins_ll):
+            for j, d in enumerate(dests_ll):
+                miles = estimated_road_miles(o, d)
+                drive_distances[(i, j)] = miles
+                drive_times[(i, j)] = estimated_drive_minutes(miles)
 
     def minutes_to_time(total_min):
         """Convert elapsed minutes from midnight to HH:MM AM/PM format."""
